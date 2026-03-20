@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 动态粒子力导向网络图</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            overflow: hidden;
+            background: #000;
+            font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
+        }
+        #canvas-container {
+            width: 100vw;
+            height: 100vh;
+        }
+        #tooltip {
+            position: fixed;
+            padding: 12px 18px;
+            background: rgba(0, 20, 40, 0.9);
+            border: 1px solid rgba(0, 200, 255, 0.5);
+            border-radius: 8px;
+            color: #fff;
+            font-size: 14px;
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.2s ease;
+            z-index: 1000;
+            box-shadow: 0 0 20px rgba(0, 200, 255, 0.3);
+            backdrop-filter: blur(5px);
+        }
+        #tooltip.visible {
+            opacity: 1;
+        }
+        #tooltip .label {
+            color: rgba(0, 200, 255, 0.8);
+            font-size: 12px;
+            margin-bottom: 4px;
+        }
+        #tooltip .value {
+            color: #fff;
+            font-size: 16px;
+            font-weight: bold;
+        }
+        #info {
+            position: fixed;
+            bottom: 20px;
+            left: 20px;
+            color: rgba(255, 255, 255, 0.5);
+            font-size: 12px;
+            z-index: 100;
+        }
+        #loading {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #00d4ff;
+            font-size: 18px;
+            z-index: 100;
+        }
+    </style>
+</head>
+<body>
+    <div id="canvas-container"></div>
+    <div id="tooltip">
+        <div class="label">节点信息</div>
+        <div class="value" id="tooltip-content"></div>
+    </div>
+    <div id="info">拖拽旋转 | 滚轮缩放 | 悬停查看节点</div>
+    <div id="loading">加载中...</div>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+    
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        const CONFIG = {
+            nodeCount: 70,
+            connectionDistance: 8,
+            spaceRadius: 15,
+            rotationSpeed: 0.0003,
+            breatheSpeed: 0.015,
+            breatheAmplitude: 1.5
+        };
+
+        let scene, camera, renderer, controls;
+        let nodes = [];
+        let connections = [];
+        let hoveredNode = null;
+        let time = 0;
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        const tooltip = document.getElementById('tooltip');
+        const tooltipContent = document.getElementById('tooltip-content');
+        const loading = document.getElementById('loading');
+
+        function init() {
+            loading.style.display = 'none';
+
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x000510);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 0, 35);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.enablePan = false;
+            controls.minDistance = 10;
+            controls.maxDistance = 80;
+            controls.autoRotate = true;
+            controls.autoRotateSpeed = 0.3;
+
+            addAmbientParticles();
+            createNodes();
+            createConnections();
+
+            window.addEventListener('resize', onWindowResize);
+            window.addEventListener('mousemove', onMouseMove);
+
+            animate();
+        }
+
+        function addAmbientParticles() {
+            const particleCount = 2000;
+            const geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(particleCount * 3);
+            const colors = new Float32Array(particleCount * 3);
+
+            for (let i = 0; i < particleCount; i++) {
+                const i3 = i * 3;
+                const radius = 50 + Math.random() * 100;
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos(2 * Math.random() - 1);
+                
+                positions[i3] = radius * Math.sin(phi) * Math.cos(theta);
+                positions[i3 + 1] = radius * Math.sin(phi) * Math.sin(theta);
+                positions[i3 + 2] = radius * Math.cos(phi);
+
+                const brightness = 0.3 + Math.random() * 0.7;
+                colors[i3] = brightness * 0.6;
+                colors[i3 + 1] = brightness * 0.8;
+                colors[i3 + 2] = brightness;
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+            const material = new THREE.PointsMaterial({
+                size: 0.5,
+                vertexColors: true,
+                transparent: true,
+                opacity: 0.6,
+                sizeAttenuation: true
+            });
+
+            const particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+        }
+
+        function createNodes() {
+            for (let i = 0; i < CONFIG.nodeCount; i++) {
+                const weight = Math.random();
+                const radius = 0.3 + weight * 0.7;
+                
+                const color = getNodeColor(weight);
+                
+                const geometry = new THREE.SphereGeometry(radius, 32, 32);
+                const material = new THREE.MeshBasicMaterial({
+                    color: color,
+                    transparent: true,
+                    opacity: 0.9
+                });
+                
+                const node = new THREE.Mesh(geometry, material);
+                
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos(2 * Math.random() - 1);
+                const r = Math.random() * CONFIG.spaceRadius;
+                
+                node.position.set(
+                    r * Math.sin(phi) * Math.cos(theta),
+                    r * Math.sin(phi) * Math.sin(theta),
+                    r * Math.cos(phi)
+                );
+
+                node.userData = {
+                    id: i,
+                    weight: Math.round(weight * 100),
+                    basePosition: node.position.clone(),
+                    breatheOffset: Math.random() * Math.PI * 2,
+                    breatheSpeed: 0.5 + Math.random() * 0.5,
+                    originalColor: color.clone(),
+                    radius: radius
+                };
+
+                const glowGeometry = new THREE.SphereGeometry(radius * 1.5, 16, 16);
+                const glowMaterial = new THREE.MeshBasicMaterial({
+                    color: color,
+                    transparent: true,
+                    opacity: 0.15
+                });
+                const glow = new THREE.Mesh(glowGeometry, glowMaterial);
+                node.add(glow);
+                node.userData.glow = glow;
+
+                scene.add(node);
+                nodes.push(node);
+            }
+        }
+
+        function getNodeColor(weight) {
+            const cyan = new THREE.Color(0x00d4ff);
+            const orange = new THREE.Color(0xff6b35);
+            return cyan.clone().lerp(orange, weight);
+        }
+
+        function createConnections() {
+            const lineMaterial = new THREE.LineBasicMaterial({
+                color: 0x4488ff,
+                transparent: true,
+                opacity: 0.3
+            });
+
+            for (let i = 0; i < nodes.length; i++) {
+                for (let j = i + 1; j < nodes.length; j++) {
+                    const distance = nodes[i].position.distanceTo(nodes[j].position);
+                    
+                    if (distance < CONFIG.connectionDistance) {
+                        const geometry = new THREE.BufferGeometry().setFromPoints([
+                            nodes[i].position,
+                            nodes[j].position
+                        ]);
+                        
+                        const line = new THREE.Line(geometry, lineMaterial.clone());
+                        line.userData = {
+                            nodeA: nodes[i],
+                            nodeB: nodes[j],
+                            baseOpacity: 0.3 * (1 - distance / CONFIG.connectionDistance)
+                        };
+                        
+                        scene.add(line);
+                        connections.push(line);
+                    }
+                }
+            }
+        }
+
+        function updateConnections() {
+            connections.forEach(connection => {
+                const positions = connection.geometry.attributes.position.array;
+                const nodeA = connection.userData.nodeA;
+                const nodeB = connection.userData.nodeB;
+                
+                positions[0] = nodeA.position.x;
+                positions[1] = nodeA.position.y;
+                positions[2] = nodeA.position.z;
+                positions[3] = nodeB.position.x;
+                positions[4] = nodeB.position.y;
+                positions[5] = nodeB.position.z;
+                
+                connection.geometry.attributes.position.needsUpdate = true;
+            });
+        }
+
+        function onMouseMove(event) {
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(nodes, true);
+
+            if (intersects.length > 0) {
+                let targetNode = intersects[0].object;
+                while (targetNode.parent && !targetNode.userData.id && targetNode.userData.id !== 0) {
+                    targetNode = targetNode.parent;
+                }
+                
+                if (!targetNode.userData && targetNode.userData.id !== 0) return;
+                
+                const newHoveredNode = targetNode;
+                
+                if (hoveredNode !== newHoveredNode) {
+                    if (hoveredNode) {
+                        resetNodeStyle(hoveredNode);
+                    }
+                    
+                    hoveredNode = newHoveredNode;
+                    highlightNode(hoveredNode);
+                    highlightConnections(hoveredNode);
+                }
+                
+                showTooltip(event, hoveredNode.userData);
+            } else {
+                if (hoveredNode) {
+                    resetNodeStyle(hoveredNode);
+                    resetConnections();
+                    hoveredNode = null;
+                }
+                hideTooltip();
+            }
+        }
+
+        function highlightNode(node) {
+            node.material.color.setHex(0xffffff);
+            node.material.opacity = 1;
+            node.scale.setScalar(1.3);
+            if (node.userData.glow) {
+                node.userData.glow.material.opacity = 0.4;
+            }
+        }
+
+        function resetNodeStyle(node) {
+            node.material.color.copy(node.userData.originalColor);
+            node.material.opacity = 0.9;
+            node.scale.setScalar(1);
+            if (node.userData.glow) {
+                node.userData.glow.material.opacity = 0.15;
+            }
+        }
+
+        function highlightConnections(targetNode) {
+            connections.forEach(connection => {
+                const nodeA = connection.userData.nodeA;
+                const nodeB = connection.userData.nodeB;
+                
+                if (nodeA === targetNode || nodeB === targetNode) {
+                    connection.material.opacity = 0.8;
+                    connection.material.color.setHex(0x00ffff);
+                } else {
+                    connection.material.opacity = 0.05;
+                }
+            });
+        }
+
+        function resetConnections() {
+            connections.forEach(connection => {
+                connection.material.opacity = connection.userData.baseOpacity;
+                connection.material.color.setHex(0x4488ff);
+            });
+        }
+
+        function showTooltip(event, userData) {
+            tooltipContent.innerHTML = `节点 ID: #${String(userData.id).padStart(2, '0')}<br>权重: ${userData.weight}`;
+            tooltip.style.left = (event.clientX + 15) + 'px';
+            tooltip.style.top = (event.clientY + 15) + 'px';
+            tooltip.classList.add('visible');
+        }
+
+        function hideTooltip() {
+            tooltip.classList.remove('visible');
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            time += CONFIG.breatheSpeed;
+
+            nodes.forEach(node => {
+                const data = node.userData;
+                const breatheX = Math.sin(time * data.breatheSpeed + data.breatheOffset) * CONFIG.breatheAmplitude;
+                const breatheY = Math.cos(time * data.breatheSpeed * 0.7 + data.breatheOffset) * CONFIG.breatheAmplitude * 0.8;
+                const breatheZ = Math.sin(time * data.breatheSpeed * 1.3 + data.breatheOffset + 1) * CONFIG.breatheAmplitude * 0.6;
+                
+                node.position.x = data.basePosition.x + breatheX;
+                node.position.y = data.basePosition.y + breatheY;
+                node.position.z = data.basePosition.z + breatheZ;
+            });
+
+            updateConnections();
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        init();
+    </script>
+</body>
+</html>
